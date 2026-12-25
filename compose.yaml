@@ -1,47 +1,62 @@
+name: cms-local
+
 services:
   postgres:
-    image: postgres:15-alpine
+    image: postgres:18.7-alpine
     environment:
       POSTGRES_DB: configdb
       POSTGRES_USER: config_user
-      POSTGRES_PASSWORD: config_pass
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD before starting Compose}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres18:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U config_user -d configdb"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
   redis:
-    image: redis:7-alpine
+    image: redis:8.12.2-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-16379}:6379"
+    volumes:
+      - lookup:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.6.1
-    profiles:
-      - kafka
-    environment:
-      ZOOKEEPER_CLIENT_PORT: "2181"
-      ZOOKEEPER_TICK_TIME: "2000"
+  app:
+    build: .
+    stop_grace_period: 40s
     ports:
-      - "2181:2181"
-
-  kafka:
-    image: confluentinc/cp-kafka:7.6.1
-    profiles:
-      - kafka
-    ports:
-      - "9092:9092"
+      - "127.0.0.1:${APP_PORT:-18081}:18081"
     environment:
-      KAFKA_BROKER_ID: "1"
-      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
-      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:9092"
-      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://localhost:9092"
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      SPRING_PROFILES_ACTIVE: local
+      APP_SECURITY_ADMIN: ${APP_SECURITY_ADMIN:?Generate a local admin token}
+      APP_SECURITY_WRITER: ${APP_SECURITY_WRITER:?Generate a local writer token}
+      APP_SECURITY_READER: ${APP_SECURITY_READER:?Generate a local reader token}
+      DB_URL: jdbc:postgresql://postgres:5432/configdb
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD before starting Compose}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      LOOKUP_TTL: ${LOOKUP_TTL:-300s}
+      KAFKA_ENABLED: "false"
     depends_on:
-      - zookeeper
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "3", "http://localhost:18081/actuator/health/readiness"]
+      start_period: 30s
+      interval: 5s
+      timeout: 4s
+      retries: 20
 
 volumes:
-  postgres_data:
+  postgres18:
+  lookup:
