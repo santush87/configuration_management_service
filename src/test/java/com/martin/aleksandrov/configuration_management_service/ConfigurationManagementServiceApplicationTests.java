@@ -16,12 +16,16 @@ import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.http.MediaType;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.kafka.KafkaContainer;
@@ -58,6 +62,87 @@ class ConfigurationManagementServiceApplicationTests extends DatabaseTest {
     }
 
     @Test
+    void localRolesAndOperationalEndpointsAreSeparated() {
+        var base = "http://localhost:" + port;
+        var anonymous = RestClient.create(base);
+        var reader = new ConfigurationClient(base, () -> READER);
+        var writer = new ConfigurationClient(base, () -> WRITER);
+        var request = new ConfigurationRequest("roles", "dev", "key", "on");
+        assertThat(anonymous.get().uri("/actuator/health").retrieve().requiredBody(String.class))
+                .contains("UP").doesNotContain("redis", "db", "components");
+        assertThatThrownBy(() -> anonymous.get().uri(PATH).retrieve().toBodilessEntity())
+                .isInstanceOfSatisfying(HttpClientErrorException.class, failure -> {
+                    assertThat(failure.getStatusCode().value()).isEqualTo(401);
+                    assertThat(failure.getResponseBodyAsString()).contains("timestamp", "details");
+                    assertThat(failure.getResponseHeaders().getFirst("X-Request-ID")).isNotBlank();
+                });
+        expectStatus(401, () -> new ConfigurationClient(base, () -> "unknown").list(null, null));
+        expectStatus(403, () -> reader.create(request));
+        var created = writer.create(request);
+        assertThat(reader.getById(created.id())).isEqualTo(created);
+        assertThat(writer.list("roles", null)).containsExactly(created);
+        expectStatus(403, () -> reader.update(created.id(), request));
+        writer.update(created.id(), new ConfigurationRequest("roles", "dev", "key", "off"));
+        expectStatus(403, () -> writer.delete(created.id()));
+        client.delete(created.id());
+        var retry = "/api/outbox/" + java.util.UUID.randomUUID() + "/retry";
+        assertThatThrownBy(() -> anonymous.post().uri(retry).headers(h -> h.setBearerAuth(WRITER))
+                .retrieve().toBodilessEntity()).isInstanceOf(HttpClientErrorException.Forbidden.class);
+        assertThatThrownBy(() -> http.post().uri(retry).retrieve().toBodilessEntity())
+                .isInstanceOf(HttpClientErrorException.Conflict.class);
+        assertThatThrownBy(() -> anonymous.get().uri("/actuator/prometheus").headers(h -> h.setBearerAuth(READER))
+                .retrieve().toBodilessEntity()).isInstanceOf(HttpClientErrorException.Forbidden.class);
+    }
+
+    private void expectStatus(int status, org.assertj.core.api.ThrowableAssert.ThrowingCallable operation) {
+        assertThatThrownBy(operation).isInstanceOfSatisfying(ConfigurationClientException.class,
+                failure -> assertThat(failure.status()).isEqualTo(status));
+    }
+
+    @Test
+    void conditionalRequestsProtectUpdatesAndDeletes() {
+        var request = new ConfigurationRequest("etag", "dev", "key", "original");
+        long id = client.create(request).id();
+        client.update(id, new ConfigurationRequest("etag", "dev", "key", "v1"));
+        var a = client.getVersioned(id);
+        var b = client.getVersioned(id);
+        assertThat(a.configuration().version()).isOne();
+        assertThat(b.etag()).isEqualTo(a.etag()).startsWith("\"").endsWith("\"");
+        assertThat(client.getIfChanged(id, a.etag())).isEmpty();
+        assertThat(client.getIfChanged(id, "W/" + a.etag())).isEmpty();
+        expectStatus(412, () -> client.update(id, request, "W/" + a.etag()));
+        var winner = client.update(id, new ConfigurationRequest("etag", "dev", "key", "winner"),
+                "\"other\", " + a.etag());
+        expectStatus(412, () -> client.update(id, request, b.etag()));
+        expectStatus(412, () -> client.delete(id, b.etag()));
+        var current = client.getIfChanged(id, b.etag()).orElseThrow();
+        assertThat(current.configuration()).isEqualTo(winner);
+        client.delete(id, "*");
+        expectStatus(412, () -> client.delete(id, current.etag()));
+    }
+
+    @Test
+    void filteredPagesHaveDeterministicTiesAndBoundaries() {
+        var one = client.create(new ConfigurationRequest("page+test", "only", "z", "value"));
+        var two = client.create(new ConfigurationRequest("page+test", "only", "a+", "value"));
+        client.create(new ConfigurationRequest("page+test", "other", "a+", "value"));
+        var reader = new ConfigurationClient("http://localhost:" + port, () -> READER);
+        var first = reader.page("page+test", "only", null, 0, 1, "environment", "desc");
+        assertThat(first.content()).containsExactly(one);
+        assertThat(first.first()).isTrue();
+        assertThat(first.last()).isFalse();
+        assertThat(first.totalElements()).isEqualTo(2);
+        assertThat(first.totalPages()).isEqualTo(2);
+        assertThat(reader.page(null, "only", null, 1, 1, "environment", "asc").content()).containsExactly(two);
+        assertThat(reader.page("page+test", "only", "a+", 0, 100, "id", "desc").content()).containsExactly(two);
+        assertThat(reader.page("page+test", "only", null, 0, 20, "id", "desc").content()).containsExactly(two, one);
+        assertThat(reader.page("page+test", null, null, 9, 20, "id", "asc").content()).isEmpty();
+        var defaults = http.get().uri(PATH + "/page").retrieve().requiredBody(com.martin.aleksandrov.configuration_management_service.dto.ConfigurationPage.class);
+        assertThat(defaults.size()).isEqualTo(20);
+        assertThat(defaults.page()).isZero();
+    }
+
+    @Test
     void sdkRoundTripsSpecialCharactersAndAllFilterCombinations() {
         String app = "orders+eu";
         String key = "a+b /?&=#%";
@@ -87,6 +172,55 @@ class ConfigurationManagementServiceApplicationTests extends DatabaseTest {
                 .isInstanceOfSatisfying(ConfigurationClientException.class, ex -> assertThat(ex.status()).isEqualTo(409));
         var deletion = http.delete().uri(PATH + "/{id}", response.getBody().id()).retrieve().toBodilessEntity();
         assertThat(deletion.getStatusCode().value()).isEqualTo(204);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/page?page=-1", "/page?size=0", "/page?size=101", "/page?sort=configValue",
+            "/page?sort=id,desc", "/page?direction=sideways", "/page?configKey=", "/page?page=2147483647",
+            "/0", "/abc", "?application=", "?environment=%20", "/lookup?key=a",
+            "/lookup?application=b&environment=dev&key="})
+    void invalidParametersReturnApiErrors(String path) {
+        assertThatThrownBy(() -> http.get().uri(PATH + path.replace("%20", " ")).retrieve().toBodilessEntity())
+                .isInstanceOfSatisfying(HttpClientErrorException.class, failure -> {
+                    assertThat(failure.getStatusCode().value()).isEqualTo(400);
+                    assertThat(json.readTree(failure.getResponseBodyAsString()).path("status").asInt()).isEqualTo(400);
+                });
+    }
+
+    @Test
+    void rejectsMalformedBlankAndOversizedFieldsWithoutEchoingTheValue() {
+        for (String body : List.of("{", "{}", json.writeValueAsString(
+                new ConfigurationRequest(" ", "z".repeat(51), "k".repeat(151), "private-value")),
+                json.writeValueAsString(new ConfigurationRequest("a".repeat(101), "dev", "key", " ")))) {
+            assertThatThrownBy(() -> http.post().uri(PATH).contentType(MediaType.APPLICATION_JSON)
+                    .body(body).retrieve().toBodilessEntity())
+                    .isInstanceOfSatisfying(HttpClientErrorException.class, failure -> {
+                        assertThat(failure.getStatusCode().value()).isEqualTo(400);
+                        assertThat(failure.getResponseBodyAsString()).contains("timestamp", "details")
+                                .doesNotContain("private-value");
+                    });
+        }
+    }
+
+    @Test
+    void documentsTheApiAndExposesOperationalEndpoints() {
+        var document = json.readTree(http.get().uri("/v3/api-docs").retrieve().requiredBody(String.class));
+        var paths = document.path("paths");
+        assertThat(paths.path(PATH).path("post").path("responses").has("201")).isTrue();
+        assertThat(paths.path(PATH + "/lookup").path("get").path("responses").has("304")).isTrue();
+        assertThat(paths.path(PATH + "/{id}").path("get").path("parameters").toString()).contains("If-None-Match");
+        assertThat(paths.path(PATH + "/{id}").path("put").path("responses").has("412")).isTrue();
+        assertThat(paths.path(PATH + "/{id}").path("delete").path("responses").has("412")).isTrue();
+        assertThat(paths.path("/api/outbox/{eventId}/retry").path("post").path("responses").has("204")).isTrue();
+        assertThat(document.path("components").path("schemas").has("ConfigurationRequest")).isTrue();
+        assertThat(http.get().uri("/swagger-ui/index.html").retrieve().requiredBody(String.class))
+                .contains("Swagger UI");
+        assertThat(http.get().uri("/actuator/health").retrieve().requiredBody(String.class))
+                .contains("UP", "redis", "db");
+        assertThat(http.get().uri("/actuator/metrics").retrieve().requiredBody(String.class))
+                .contains("jvm.memory.used");
+        assertThat(http.get().uri("/actuator/prometheus").retrieve().requiredBody(String.class))
+                .contains("jvm_memory_used_bytes");
     }
 
     @Test
