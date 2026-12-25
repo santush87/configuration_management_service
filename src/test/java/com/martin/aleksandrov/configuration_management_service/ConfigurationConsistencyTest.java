@@ -18,6 +18,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -43,6 +44,15 @@ class ConfigurationConsistencyTest extends DatabaseTest {
         assertThat(context.getBeansOfType(ConfigurationPublisher.class)).isEmpty();
         assertThat(context.containsBean("publicationExecutor")).isFalse();
         assertThat(context.containsBean("configUpdatesTopic")).isFalse();
+    }
+
+    @Test
+    void lightweightWritesDoNotAccumulateEvents(@Autowired org.springframework.jdbc.core.JdbcTemplate db) {
+        var entry = service.create(request("light", "dev", "disabled"));
+        service.delete(entry.id());
+        assertThat(db.queryForObject("select count(*) from configuration_outbox", Long.class)).isZero();
+        assertThat(db.queryForObject("select count(*) from flyway_schema_history where success and version in ('1','2','3','4')",
+                Long.class)).isEqualTo(4);
     }
 
     @Test
@@ -149,6 +159,26 @@ class ConfigurationConsistencyTest extends DatabaseTest {
         service.create(request("a", "other", "excluded"));
         assertThat(service.list(Optional.empty(), Optional.of("target")))
                 .extracting(ConfigurationResponse::configKey).containsExactly("included");
+    }
+
+    @Test
+    void staleTransactionCannotOverwriteTheCommittedWinner() {
+        var original = cached("race");
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            assertThatThrownBy(() -> transactions.executeWithoutResult(status -> {
+                repository.findById(original.id()).orElseThrow();
+                try {
+                    worker.submit(() -> service.update(original.id(),
+                            new ConfigurationRequest("billing", "dev", "race", "winner")))
+                            .get(10, TimeUnit.SECONDS);
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+                service.update(original.id(), new ConfigurationRequest("billing", "dev", "race", "loser"),
+                        com.martin.aleksandrov.configuration_management_service.service.ConfigurationTag.of(original.id(), original.version()));
+            })).isInstanceOf(OptimisticLockingFailureException.class);
+        }
+        assertThat(service.getByKey("billing", "dev", "race").configValue()).isEqualTo("winner");
     }
 
     @Test

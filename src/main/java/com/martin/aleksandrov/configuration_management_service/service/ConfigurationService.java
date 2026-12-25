@@ -1,17 +1,24 @@
 package com.martin.aleksandrov.configuration_management_service.service;
 
+import com.martin.aleksandrov.configuration_management_service.dto.ConfigurationPage;
 import com.martin.aleksandrov.configuration_management_service.dto.ConfigurationRequest;
 import com.martin.aleksandrov.configuration_management_service.dto.ConfigurationResponse;
 import com.martin.aleksandrov.configuration_management_service.exception.ConfigurationNotFoundException;
 import com.martin.aleksandrov.configuration_management_service.exception.DuplicateConfigurationException;
+import com.martin.aleksandrov.configuration_management_service.exception.PreconditionFailedException;
 import com.martin.aleksandrov.configuration_management_service.model.ConfigurationEntry;
 import com.martin.aleksandrov.configuration_management_service.model.ConfigurationEvent.Type;
 import com.martin.aleksandrov.configuration_management_service.repository.ConfigurationEntryRepository;
+import jakarta.persistence.criteria.Predicate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -57,6 +64,23 @@ public class ConfigurationService {
         return entries.stream().map(ConfigurationService::response).toList();
     }
 
+    @Transactional(readOnly = true)
+    public ConfigurationPage page(String application, String environment, String configKey,
+                                  int page, int size, String sort, String direction) {
+        var order = Sort.by(Sort.Direction.fromString(direction), sort);
+        if (!sort.equals("id")) order = order.and(Sort.by("id"));
+        Specification<ConfigurationEntry> filter = (root, query, cb) -> {
+            var criteria = new ArrayList<Predicate>();
+            if (application != null) criteria.add(cb.equal(root.get("application"), application));
+            if (environment != null) criteria.add(cb.equal(root.get("environment"), environment));
+            if (configKey != null) criteria.add(cb.equal(root.get("configKey"), configKey));
+            return cb.and(criteria.toArray(Predicate[]::new));
+        };
+        var result = repository.findAll(filter, PageRequest.of(page, size, order)).map(ConfigurationService::response);
+        return new ConfigurationPage(result.getContent(), page, size, result.getTotalElements(),
+                result.getTotalPages(), result.isFirst(), result.isLast());
+    }
+
     public ConfigurationResponse getByKey(String application, String environment, String configKey) {
         var key = new LookupKey(application, environment, configKey);
         return cache.lookup(key, () -> repository
@@ -67,7 +91,12 @@ public class ConfigurationService {
 
     @Transactional
     public ConfigurationResponse update(Long id, ConfigurationRequest request) {
-        var entry = find(id);
+        return update(id, request, null);
+    }
+
+    @Transactional
+    public ConfigurationResponse update(Long id, ConfigurationRequest request, String ifMatch) {
+        var entry = forChange(id, ifMatch);
         var oldKey = LookupKey.of(entry);
         if (oldKey.equals(new LookupKey(request.application(), request.environment(), request.configKey()))
                 && entry.getConfigValue().equals(request.configValue())) {
@@ -79,10 +108,22 @@ public class ConfigurationService {
 
     @Transactional
     public void delete(Long id) {
-        var entry = find(id);
+        delete(id, null);
+    }
+
+    @Transactional
+    public void delete(Long id, String ifMatch) {
+        var entry = forChange(id, ifMatch);
         repository.delete(entry);
         repository.flush();
         notifyChange(entry, Type.DELETED, LookupKey.of(entry));
+    }
+
+    private ConfigurationEntry forChange(Long id, String ifMatch) {
+        if (ifMatch == null) return find(id);
+        var entry = repository.findById(id).orElseThrow(PreconditionFailedException::new);
+        ConfigurationTag.requireMatch(ifMatch, id, entry.getVersion());
+        return entry;
     }
 
     private ConfigurationEntry find(Long id) {
