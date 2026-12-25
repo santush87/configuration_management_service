@@ -12,11 +12,10 @@ import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
 import jakarta.persistence.Version;
 import java.time.Instant;
-import lombok.AllArgsConstructor;
-import lombok.Builder;
+import java.time.temporal.ChronoUnit;
+import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
-import lombok.Setter;
 
 @Entity
 @Table(
@@ -26,15 +25,14 @@ import lombok.Setter;
                 columnNames = {"application", "environment", "config_key"}
         ),
         indexes = {
-                @Index(name = "idx_config_app_env", columnList = "application,environment"),
-                @Index(name = "idx_config_key", columnList = "config_key")
+                @Index(name = "idx_config_app_env_id", columnList = "application,environment,id"),
+                @Index(name = "idx_config_application_id", columnList = "application,id"),
+                @Index(name = "idx_config_key", columnList = "config_key"),
+                @Index(name = "idx_config_environment_id", columnList = "environment,id")
         }
 )
 @Getter
-@Setter
-@NoArgsConstructor
-@AllArgsConstructor
-@Builder
+@NoArgsConstructor(access = AccessLevel.PROTECTED)
 public class ConfigurationEntry {
 
     @Id
@@ -54,6 +52,7 @@ public class ConfigurationEntry {
     private String configValue;
 
     @Version
+    @Column(nullable = false)
     private Long version;
 
     @Column(name = "created_at", nullable = false, updatable = false)
@@ -62,15 +61,26 @@ public class ConfigurationEntry {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
+    public ConfigurationEntry(String application, String environment, String configKey, String configValue) {
+        update(application, environment, configKey, configValue);
+    }
+
+    public void update(String application, String environment, String configKey, String configValue) {
+        this.application = application;
+        this.environment = environment;
+        this.configKey = configKey;
+        this.configValue = configValue;
+    }
+
     @PrePersist
     public void prePersist() {
-        Instant now = Instant.now();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
         createdAt = now;
         updatedAt = now;
     }
 
     @PreUpdate
     public void preUpdate() {
-        updatedAt = Instant.now();
+        updatedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
     }
 }

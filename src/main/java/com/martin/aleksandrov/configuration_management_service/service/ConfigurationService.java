@@ -5,68 +5,39 @@ import com.martin.aleksandrov.configuration_management_service.dto.Configuration
 import com.martin.aleksandrov.configuration_management_service.exception.ConfigurationNotFoundException;
 import com.martin.aleksandrov.configuration_management_service.exception.DuplicateConfigurationException;
 import com.martin.aleksandrov.configuration_management_service.model.ConfigurationEntry;
-import com.martin.aleksandrov.configuration_management_service.model.ConfigurationEvent;
+import com.martin.aleksandrov.configuration_management_service.model.ConfigurationEvent.Type;
 import com.martin.aleksandrov.configuration_management_service.repository.ConfigurationEntryRepository;
-import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
-import org.springframework.cache.Cache;
-import org.springframework.cache.CacheManager;
-import org.springframework.cache.annotation.Cacheable;
+import org.hibernate.exception.ConstraintViolationException;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class ConfigurationService {
-
-    private static final String CACHE_NAME = "configLookup";
-
     private final ConfigurationEntryRepository repository;
-    private final ConfigurationPublisher publisher;
-    private final CacheManager cacheManager;
+    private final Outbox outbox;
+    private final ApplicationEventPublisher events;
 
-    public ConfigurationService(
-            ConfigurationEntryRepository repository,
-            ConfigurationPublisher publisher,
-            CacheManager cacheManager
-    ) {
+    public ConfigurationService(ConfigurationEntryRepository repository,
+                                ApplicationEventPublisher events, Outbox outbox) {
         this.repository = repository;
-        this.publisher = publisher;
-        this.cacheManager = cacheManager;
+        this.events = events;
+        this.outbox = outbox;
     }
 
     @Transactional
     public ConfigurationResponse create(ConfigurationRequest request) {
-        if (repository.existsByApplicationAndEnvironmentAndConfigKey(
-                request.getApplication(),
-                request.getEnvironment(),
-                request.getConfigKey()
-        )) {
-            throw new DuplicateConfigurationException(
-                    request.getApplication(),
-                    request.getEnvironment(),
-                    request.getConfigKey()
-            );
-        }
-
-        ConfigurationEntry entry = ConfigurationEntry.builder()
-                .application(request.getApplication())
-                .environment(request.getEnvironment())
-                .configKey(request.getConfigKey())
-                .configValue(request.getConfigValue())
-                .build();
-
-        ConfigurationEntry saved = repository.save(entry);
-        evictLookupCache(saved);
-        publishEvent("CREATED", saved);
-        return toResponse(saved);
+        var entry = new ConfigurationEntry(request.application(), request.environment(),
+                request.configKey(), request.configValue());
+        return save(entry, Type.CREATED, LookupKey.of(entry));
     }
 
     @Transactional(readOnly = true)
     public ConfigurationResponse getById(Long id) {
-        ConfigurationEntry entry = repository.findById(id)
-                .orElseThrow(() -> new ConfigurationNotFoundException(id));
-        return toResponse(entry);
+        return response(find(id));
     }
 
     @Transactional(readOnly = true)
@@ -76,96 +47,69 @@ public class ConfigurationService {
             entries = repository.findAllByApplicationAndEnvironment(application.get(), environment.get());
         } else if (application.isPresent()) {
             entries = repository.findAllByApplication(application.get());
+        } else if (environment.isPresent()) {
+            entries = repository.findAllByEnvironment(environment.get());
         } else {
             entries = repository.findAll();
         }
-        return entries.stream().map(this::toResponse).toList();
+        return entries.stream().map(ConfigurationService::response).toList();
     }
 
-    @Cacheable(cacheNames = CACHE_NAME, key = "#p0 + ':' + #p1 + ':' + #p2")
-    @Transactional(readOnly = true)
     public ConfigurationResponse getByKey(String application, String environment, String configKey) {
-        ConfigurationEntry entry = repository.findByApplicationAndEnvironmentAndConfigKey(
-                        application,
-                        environment,
-                        configKey
-                )
+        return repository
+                .findByApplicationAndEnvironmentAndConfigKey(application, environment, configKey)
+                .map(ConfigurationService::response)
                 .orElseThrow(() -> new ConfigurationNotFoundException(application, environment, configKey));
-        return toResponse(entry);
     }
 
     @Transactional
     public ConfigurationResponse update(Long id, ConfigurationRequest request) {
-        ConfigurationEntry entry = repository.findById(id)
-                .orElseThrow(() -> new ConfigurationNotFoundException(id));
-
-        boolean keyChanged = !entry.getApplication().equals(request.getApplication())
-                || !entry.getEnvironment().equals(request.getEnvironment())
-                || !entry.getConfigKey().equals(request.getConfigKey());
-
-        if (keyChanged && repository.existsByApplicationAndEnvironmentAndConfigKey(
-                request.getApplication(),
-                request.getEnvironment(),
-                request.getConfigKey()
-        )) {
-            throw new DuplicateConfigurationException(
-                    request.getApplication(),
-                    request.getEnvironment(),
-                    request.getConfigKey()
-            );
+        var entry = find(id);
+        var oldKey = LookupKey.of(entry);
+        if (oldKey.equals(new LookupKey(request.application(), request.environment(), request.configKey()))
+                && entry.getConfigValue().equals(request.configValue())) {
+            return response(entry);
         }
-
-        entry.setApplication(request.getApplication());
-        entry.setEnvironment(request.getEnvironment());
-        entry.setConfigKey(request.getConfigKey());
-        entry.setConfigValue(request.getConfigValue());
-
-        ConfigurationEntry saved = repository.save(entry);
-        evictLookupCache(saved);
-        publishEvent("UPDATED", saved);
-        return toResponse(saved);
+        entry.update(request.application(), request.environment(), request.configKey(), request.configValue());
+        return save(entry, Type.UPDATED, oldKey);
     }
 
     @Transactional
     public void delete(Long id) {
-        ConfigurationEntry entry = repository.findById(id)
-                .orElseThrow(() -> new ConfigurationNotFoundException(id));
+        var entry = find(id);
         repository.delete(entry);
-        evictLookupCache(entry);
-        publishEvent("DELETED", entry);
+        repository.flush();
+        notifyChange(entry, Type.DELETED, LookupKey.of(entry));
     }
 
-    private void publishEvent(String type, ConfigurationEntry entry) {
-        ConfigurationEvent event = ConfigurationEvent.builder()
-                .eventType(type)
-                .id(entry.getId())
-                .application(entry.getApplication())
-                .environment(entry.getEnvironment())
-                .configKey(entry.getConfigKey())
-                .version(entry.getVersion())
-                .timestamp(Instant.now())
-                .build();
-        publisher.publish(event);
+    private ConfigurationEntry find(Long id) {
+        return repository.findById(id).orElseThrow(() -> new ConfigurationNotFoundException(id));
     }
 
-    private void evictLookupCache(ConfigurationEntry entry) {
-        Cache cache = cacheManager.getCache(CACHE_NAME);
-        if (cache != null) {
-            String key = entry.getApplication() + ":" + entry.getEnvironment() + ":" + entry.getConfigKey();
-            cache.evict(key);
+    private ConfigurationResponse save(ConfigurationEntry entry, Type type, LookupKey previous) {
+        try {
+            // Flush before taking a snapshot of the optimistic version and audit timestamps.
+            entry = repository.saveAndFlush(entry);
+        } catch (DataIntegrityViolationException failure) {
+            if (failure.getCause() instanceof ConstraintViolationException violation
+                    && "uk_config_entry_key".equals(violation.getConstraintName())) {
+                throw new DuplicateConfigurationException(entry.getApplication(), entry.getEnvironment(),
+                        entry.getConfigKey());
+            }
+            throw failure;
         }
+        notifyChange(entry, type, previous);
+        return response(entry);
     }
 
-    private ConfigurationResponse toResponse(ConfigurationEntry entry) {
-        return ConfigurationResponse.builder()
-                .id(entry.getId())
-                .application(entry.getApplication())
-                .environment(entry.getEnvironment())
-                .configKey(entry.getConfigKey())
-                .configValue(entry.getConfigValue())
-                .version(entry.getVersion())
-                .createdAt(entry.getCreatedAt())
-                .updatedAt(entry.getUpdatedAt())
-                .build();
+    private void notifyChange(ConfigurationEntry entry, Type type, LookupKey previous) {
+        outbox.append(entry, type);
+        events.publishEvent(new ConfigurationChanged(previous, LookupKey.of(entry)));
+    }
+
+    private static ConfigurationResponse response(ConfigurationEntry entry) {
+        return new ConfigurationResponse(entry.getId(), entry.getApplication(), entry.getEnvironment(),
+                entry.getConfigKey(), entry.getConfigValue(), entry.getVersion(),
+                entry.getCreatedAt(), entry.getUpdatedAt());
     }
 }
