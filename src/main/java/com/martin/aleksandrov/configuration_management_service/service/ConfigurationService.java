@@ -18,12 +18,14 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class ConfigurationService {
     private final ConfigurationEntryRepository repository;
+    private final LookupCache cache;
     private final Outbox outbox;
     private final ApplicationEventPublisher events;
 
-    public ConfigurationService(ConfigurationEntryRepository repository,
+    public ConfigurationService(ConfigurationEntryRepository repository, LookupCache cache,
                                 ApplicationEventPublisher events, Outbox outbox) {
         this.repository = repository;
+        this.cache = cache;
         this.events = events;
         this.outbox = outbox;
     }
@@ -56,10 +58,11 @@ public class ConfigurationService {
     }
 
     public ConfigurationResponse getByKey(String application, String environment, String configKey) {
-        return repository
+        var key = new LookupKey(application, environment, configKey);
+        return cache.lookup(key, () -> repository
                 .findByApplicationAndEnvironmentAndConfigKey(application, environment, configKey)
                 .map(ConfigurationService::response)
-                .orElseThrow(() -> new ConfigurationNotFoundException(application, environment, configKey));
+                .orElseThrow(() -> new ConfigurationNotFoundException(application, environment, configKey)));
     }
 
     @Transactional
