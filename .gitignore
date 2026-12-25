@@ -33,3 +33,9 @@ build/
 
 ### VS Code ###
 .vscode/
+
+# Local configuration and generated code graph
+.env
+.env.*
+!.env.example
+graphify-out/
