@@ -1,0 +1,38 @@
+plugins {
+    id 'java-library'
+    id 'jacoco'
+}
+
+group = rootProject.group
+version = rootProject.version
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(25)
+    withSourcesJar()
+}
+
+repositories { mavenCentral() }
+
+dependencies {
+    api platform(rootProject.bootBom)
+    api 'org.springframework:spring-web'
+    api 'jakarta.validation:jakarta.validation-api'
+    implementation 'tools.jackson.core:jackson-databind'
+    compileOnly 'org.projectlombok:lombok'
+    annotationProcessor platform(rootProject.bootBom)
+    annotationProcessor 'org.projectlombok:lombok'
+    testImplementation 'org.springframework:spring-test'
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testImplementation 'org.assertj:assertj-core'
+    testImplementation 'org.hamcrest:hamcrest'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+jacoco.toolVersion = rootProject.jacoco.toolVersion
+test { useJUnitPlatform() }
+
+tasks.register('sdkDist', Sync) {
+    from tasks.jar
+    from configurations.runtimeClasspath
+    into layout.buildDirectory.dir('sdk')
+}
